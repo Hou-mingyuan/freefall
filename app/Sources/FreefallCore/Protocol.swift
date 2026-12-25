@@ -38,6 +38,8 @@ public enum EventType {
     public static let confirmRequest = "confirm.request"
     public static let inkDraw = "ink.draw"
     public static let say = "say"
+    /// The words of a say line still streaming (to clients that send `say.stream`); the `say` that follows replaces them.
+    public static let sayPartial = "say.partial"
     public static let taskUpdated = "task.updated"
     public static let clockReport = "clock.report"
     public static let error = "error"
@@ -487,6 +489,9 @@ public struct SessionCreated: Codable, Equatable, Sendable {
     public var stt: String? = nil
     /// The brain's speech-to-text runs on this Mac (whisper-local). Absent from older brains.
     public var voice_local: Bool?
+    /// Outside Live, no frame or app text leaves this Mac (egress.py
+    /// screen_stays_local). Absent from older brains.
+    public var screen_local: Bool? = nil
     /// The brain's half of the owner proof (BrainLaunch.ownerProof), only
     /// to the app that started it. Absent from any other brain.
     public var owner_proof: String? = nil
@@ -616,6 +621,13 @@ public struct InkDraw: Codable, Equatable, Sendable {
 }
 
 public struct SayEvent: Codable, Equatable, Sendable { public var text: String }
+
+/// `say.partial`: the words so far of a say line the model is still writing,
+/// or `withdrawn: true` when that line will not run.
+public struct SayPartial: Codable, Equatable, Sendable {
+    public var text: String
+    public var withdrawn: Bool?
+}
 
 public struct RoutineStep: Codable, Equatable, Sendable {
     public var action: String

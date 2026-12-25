@@ -72,6 +72,10 @@ public final class ScreenCapturer: NSObject, SCStreamOutput, SCStreamDelegate {
     let clock: SessionClock
     let onFrame: (CapturedFrame) -> Void
     public var onError: ((String) -> Void)?
+    /// The stream stopped: the system stopped it (its display slept, was
+    /// unplugged or replaced) or the user did (`stoppedByUser`). Not called
+    /// for `stop()`.
+    public var onStop: ((Error) -> Void)?
     /// Diagnostics (target window changes, region switches), logged only,
     /// never sent to the brain.
     public var onLog: ((String) -> Void)?
@@ -455,10 +459,7 @@ public final class ScreenCapturer: NSObject, SCStreamOutput, SCStreamDelegate {
         stopLock.lock()
         _stopped = true
         stopLock.unlock()
-        queue.async { [self] in
-            watchdog?.cancel()
-            watchdog = nil
-        }
+        stopWatchdog()
         let s = stream
         stream = nil
         Task { try? await s?.stopCapture() }
@@ -492,11 +493,21 @@ public final class ScreenCapturer: NSObject, SCStreamOutput, SCStreamDelegate {
         "Freefall needs Accessibility access to hide password fields, so no screen is sent until it is allowed in System Settings > Privacy & Security > \(page)."
     }
 
+    /// On-screen windows now, as CGWindowListCopyWindowInfo reports them.
+    /// Replaceable in tests.
+    var windowList: () -> [[String: Any]] = {
+        CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] ?? []
+    }
+
     /// Password manager windows on screen now (Quartz points), blacked out
-    /// with the password fields. Replaceable in tests.
-    var passwordManagerWindows: () -> [CGRect] = {
-        let list = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]]
-        return PasswordManagers.rects(list ?? []) { NSRunningApplication(processIdentifier: $0)?.bundleIdentifier }
+    /// with the password fields. In Private mode only the bound app's own
+    /// windows can cover its vaults in the frame. Replaceable in tests.
+    lazy var passwordManagerWindows: () -> [CGRect] = { [weak self] in
+        guard let self else { return [] }
+        let target = self.options.guardsFrames ? self.bound?.pid : nil
+        return PasswordManagers.rects(self.windowList(), capturedPID: target) {
+            NSRunningApplication(processIdentifier: $0)?.bundleIdentifier
+        }
     }
 
     /// The list read for the previous frame: it was current before this
@@ -540,8 +551,15 @@ public final class ScreenCapturer: NSObject, SCStreamOutput, SCStreamDelegate {
         }
     }
 
-    public func stream(_ stream: SCStream, didStopWithError error: Error) {
+    public func stream(_ stream: SCStream, didStopWithError error: Error) { streamStopped(error) }
+
+    /// The system stopped the stream. The session starts a new capture; until
+    /// then the watchdog must not take the dead stream's silence for a quiet
+    /// screen and send pictures of its old display.
+    func streamStopped(_ error: Error) {
+        stopWatchdog()
         onError?("capture stopped: \(error.localizedDescription)")
+        onStop?(error)
     }
 
     public func stream(_ stream: SCStream, didOutputSampleBuffer sb: CMSampleBuffer, of type: SCStreamOutputType) {
@@ -617,6 +635,20 @@ public final class ScreenCapturer: NSObject, SCStreamOutput, SCStreamDelegate {
         t.setEventHandler { [weak self] in self?.quietTick() }
         t.resume()
         watchdog = t
+    }
+
+    /// The user stopped sharing (the menu bar's screen sharing menu), not the
+    /// system. ScreenCaptureKit's own code: never the localized text.
+    static func stoppedByUser(_ error: Error) -> Bool {
+        let e = error as NSError
+        return e.domain == SCStreamError.errorDomain && e.code == SCStreamError.Code.userStopped.rawValue
+    }
+
+    func stopWatchdog() {
+        queue.async { [self] in
+            watchdog?.cancel()
+            watchdog = nil
+        }
     }
 
     /// One picture from the stream or a quiet-stream snapshot. `status` nil:
