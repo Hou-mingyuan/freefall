@@ -2,8 +2,8 @@
 
 Lookup order (later wins): defaults, ~/.config/freefall/config.toml,
 ./freefall.toml, environment (FREEFALL_*), CLI flags. The
-working-directory file may not set keys, endpoints or safety settings
-(CWD_CONFIG_UNTRUSTED).
+working-directory file may set only a few settings that cannot loosen
+safety, limits or where data goes (CWD_CONFIG_ALLOWED).
 
 API keys are never stored in config. Config only names the environment
 variable that holds each key, so a tool that injects keys into the environment
@@ -74,14 +74,57 @@ CONFIG_PATHS = [
     Path.home() / ".config" / "freefall" / "config.toml",
     CWD_CONFIG,
 ]
-# A config file in the working directory can ride along with a cloned repo.
-# It may not reroute API traffic, screen frames or voice (provider, stt,
-# live_provider, grounder, decider), pick which env vars are
-# read as keys, weaken the safety check, or choose a program to run (codex_bin).
-# The user config and an explicit --config path keep full trust; environment
-# variables still apply.
-CWD_CONFIG_UNTRUSTED = frozenset(
+# A config file in the working directory can ride along with a cloned repo,
+# so it may set only the settings in CWD_CONFIG_ALLOWED, and
+# exclude_bundle_ids only adds to the user's list (_only_adds_exclusions).
+# Every other key is ignored there with a warning: a cloned repo may not
+# reroute API traffic, screen frames or voice, pick which env vars are read
+# as keys, turn off dry run, raise the turn, time or token limits, weaken the
+# safety check, bill more per turn, make the brain act on older frames, or
+# choose a program to run. A setting added to Config later is ignored there
+# too until it is reviewed and listed here (public #3204: dry_run and the
+# limits were missing from the old list of refused keys). The user config
+# and an explicit --config path keep full trust; environment variables and
+# flags still apply.
+CWD_CONFIG_ALLOWED = frozenset(
     {
+        # Hides more apps from capture, never fewer.
+        "exclude_bundle_ids",
+        # How speech is heard and when the live model answers.
+        "stt_language",
+        "live_silence_ms",
+        # Frames kept in memory and how a kept frame is encoded: neither
+        # changes what is sent per turn or which frame a step reads.
+        "ring_size",
+        "jpeg_quality",
+    }
+)
+# Settings known to be refused from the working directory, with the reason
+# each one matters. Anything not in CWD_CONFIG_ALLOWED is refused as well
+# (CWD_CONFIG_UNTRUSTED below is every other key).
+_CWD_CONFIG_REFUSED = frozenset(
+    {
+        # Dry run, and how far one task may go (public #3204).
+        "dry_run",
+        "max_turns",
+        "max_seconds",
+        "max_tokens",
+        "pointer_max_seconds",
+        "pointer_max_presses",
+        # More frames or larger frames per turn send more of the screen and
+        # bill more; a shorter wait or a slower or deafer capture makes a step
+        # act on an older frame.
+        "frames_per_turn",
+        "max_edge",
+        "fps",
+        "change_threshold",
+        "heartbeat_s",
+        "app_response_timeout_s",
+        "coordinate_space",
+        # More reasoning or more transcription calls bill more.
+        "codex_effort",
+        "ollama",
+        "partial_every_s",
         "base_urls",
         "keys",
         "key_envs",
@@ -142,6 +185,34 @@ def _is_loopback(host: str | None) -> bool:
     if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped is not None:
         ip = ip.ipv4_mapped
     return ip.is_loopback
+
+
+# The local-network ranges of the app's brain-URL rules (BrainLaunch.hostKind):
+# RFC 1918, IPv4 link-local, IPv6 unique-local and link-local.
+_LAN_NETS = tuple(
+    ipaddress.ip_network(n)
+    for n in ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "169.254.0.0/16", "fc00::/7", "fe80::/10")
+)
+
+
+def host_kind(host: str | None) -> str:
+    """ "loopback", "lan" or "remote", by the same rules as the app's brain URL
+    (BrainLaunch.hostKind): loopback is `_is_loopback`; LAN is a private,
+    link-local or unique-local address literal, or a `NAME.local` name. Any
+    other name may resolve anywhere, so it is remote, as are 0.0.0.0 and ::."""
+    if _is_loopback(host):
+        return "loopback"
+    name = (host or "").strip("[]").lower().rstrip(".")
+    try:
+        ip = ipaddress.ip_address(name)
+    except ValueError:
+        label = name.removesuffix(".local")
+        if name.endswith(".local") and label and all(c.isascii() and (c.isalnum() or c in "-.") for c in label):
+            return "lan"
+        return "remote"
+    if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped is not None:
+        ip = ip.ipv4_mapped
+    return "lan" if any(ip in n for n in _LAN_NETS) else "remote"
 
 
 def ws_proxy(url: str) -> bool | None:
@@ -282,7 +353,8 @@ class Config:
     # OpenAI-compatible servers (openai-compatible, lmstudio, vllm, and
     # ollama with thinking kept on): sent as `reasoning_effort` when set, e.g.
     # "none" to turn thinking off on a server that thinks by default. "" =
-    # not sent. OpenRouter, DeepSeek and Vercel never send it.
+    # not sent. OpenRouter, DeepSeek and Vercel never send it. One of
+    # REASONING_EFFORTS; anything else is a config error at load time.
     reasoning_effort: str = ""
 
     # storage
@@ -416,6 +488,10 @@ def _checked_ollama(value: Any) -> dict[str, Any]:
 
 
 INTERNAL_FIELDS = frozenset({"named", "kept_local", "provider_note"})
+# Every key a config file can set that the working-directory file may not.
+CWD_CONFIG_UNTRUSTED = (
+    frozenset({f.name for f in fields(Config)} - INTERNAL_FIELDS) | {"keys"} | _CWD_CONFIG_REFUSED
+) - CWD_CONFIG_ALLOWED
 
 
 def _apply(cfg: Config, data: dict[str, Any]) -> set[str]:
@@ -467,17 +543,27 @@ def _coerce(current: Any, raw: str, env: str = "") -> Any:
     return raw
 
 
+# The reasoning_effort values OpenAI-compatible servers know: OpenAI's
+# (none, minimal, low, medium, high, xhigh), which Ollama, vLLM and LM Studio
+# take a subset of. A typo would otherwise reach the server on every turn and
+# fail there (HTTP 400) or be ignored without a word.
+REASONING_EFFORTS = ("none", "minimal", "low", "medium", "high", "xhigh")
+
+
 class ConfigError(ValueError):
     """A config file could not be opened or parsed."""
 
 
 def _untrusted(data: dict[str, Any]) -> dict[str, Any]:
-    """Drop keys a working-directory config may not set, and say which."""
-    dropped = [k for k in data if str(k).replace("-", "_") in CWD_CONFIG_UNTRUSTED]
+    """Keep only the keys a working-directory config may set
+    (CWD_CONFIG_ALLOWED), and say which were dropped. Unknown keys are
+    dropped too, as the other config files ignore them."""
+    dropped = [k for k in data if str(k).replace("-", "_") not in CWD_CONFIG_ALLOWED]
     if dropped:
         print(
             f"warning: ignoring {', '.join(dropped)} from ./freefall.toml (a working-directory "
-            "config may not change keys, endpoints or safety checks; use the user config or --config)",
+            "config may not change keys, endpoints, dry run, limits or safety checks; use the user "
+            "config or --config)",
             file=sys.stderr,
             flush=True,
         )
@@ -678,7 +764,28 @@ def load_config(
     from .safety.egress import keep_local
 
     cfg.kept_local = keep_local(cfg)
+    cfg.reasoning_effort = cfg.reasoning_effort.strip().lower()
+    if cfg.reasoning_effort and cfg.reasoning_effort not in REASONING_EFFORTS:
+        why = (
+            f"reasoning_effort {cfg.reasoning_effort!r} is not one of OpenAI's values "
+            f"({', '.join(REASONING_EFFORTS)}) (check FREEFALL_REASONING_EFFORT or the config file)"
+        )
+        if _effort_goes_to_openai(cfg):
+            raise ConfigError(why)
+        # Other OpenAI-compatible servers have values of their own (Groq
+        # documents `default` for Qwen 3): sent as written, the server decides.
+        print(f"warning: {why}; sending it as written to {cfg.provider}", file=sys.stderr)
     return cfg
+
+
+def _effort_goes_to_openai(cfg: Config) -> bool:
+    """True when reasoning_effort reaches OpenAI itself: the openai provider,
+    or an OpenAI-compatible one whose base URL is OpenAI's."""
+    vendor = split_spec(cfg.provider)[0]
+    if vendor == "openai":
+        return True
+    host = urlsplit(cfg.base_url_unchecked(vendor)).hostname or ""
+    return host == "openai.com" or host.endswith(".openai.com")
 
 
 def split_spec(spec: str) -> tuple[str, str]:

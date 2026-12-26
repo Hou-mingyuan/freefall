@@ -18,5 +18,5 @@ pub mod rules;
 /// Python's character tables and the pattern translator (shared crate).
 pub use freefall_pycompat::{pattern, pyclass};
 
-pub use deny::{deny_text, normalize_for_deny, windows_deny_text};
+pub use deny::{deny_text, normalize_for_deny, runs_downloaded_file, windows_deny_text};
 pub use rules::{Action, Command, Platform, Rules, Verdict};
