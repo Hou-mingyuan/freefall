@@ -308,6 +308,8 @@ def _win32() -> SimpleNamespace:
     user32.IsWindow.restype = wintypes.BOOL
     user32.GetWindowTextW.argtypes = [wintypes.HWND, wintypes.LPWSTR, ctypes.c_int]
     user32.GetWindowTextW.restype = ctypes.c_int
+    user32.FindWindowExW.argtypes = [wintypes.HWND, wintypes.HWND, wintypes.LPCWSTR, wintypes.LPCWSTR]
+    user32.FindWindowExW.restype = wintypes.HWND
     return SimpleNamespace(
         ctypes=ctypes,
         wintypes=wintypes,
@@ -333,6 +335,11 @@ GA_ROOT = 2
 # Public #3172: shell surfaces a click can land on that are not an app window
 # a line is planned for: the taskbars and the desktop.
 SHELL_CLASSES = frozenset({"Shell_TrayWnd", "Shell_SecondaryTrayWnd", "Progman", "WorkerW"})
+# #870, Store apps (Settings, Windows Security, Calculator): the top-level
+# window is a frame owned by one host process that every Store app shares;
+# the app itself runs in the process of the frame's CoreWindow child.
+WINDOWS_FRAME_HOSTS = frozenset({"applicationframehost.exe"})
+CORE_WINDOW_CLASS = "Windows.UI.Core.CoreWindow"
 
 
 class WindowsFrontApp:
@@ -513,6 +520,21 @@ class WindowsFrontApp:
                     w.user32.AttachThreadInput(me, theirs, False)
         except Exception:
             return False
+
+    def hosted_pid(self, win: int, pid: int) -> int | None:
+        """#870: for a Store app's frame window (owned by a shared frame host,
+        `WINDOWS_FRAME_HOSTS`), the process of the app it hosts, read from
+        its CoreWindow child. None for any other window, or when the hosted
+        app cannot be read (Windows moves the CoreWindow out of the frame
+        while the app is minimized or suspended)."""
+        try:
+            if (self.bundle_id(pid) or "") not in WINDOWS_FRAME_HOSTS:
+                return None
+            child = _win32().user32.FindWindowExW(win, None, CORE_WINDOW_CLASS, None)
+            hosted = self._pid_of(child) if child else None
+            return hosted if hosted and hosted != pid else None
+        except Exception:
+            return None
 
     def window_title(self, win: int, pid: int) -> str | None:
         """The title bar text (GetWindowTextW, at most 255 characters)."""

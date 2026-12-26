@@ -20,7 +20,13 @@ import pytest
 from freefall.act import focus
 from freefall.act.focus import bring_window_to_front, window_readers
 from freefall.brain import loop
-from freefall.brain.loop import PLANNED_CLOSED, PLANNED_IS_TERMINAL, PLANNED_REPLACED, TARGET_NOT_IN_FRONT
+from freefall.brain.loop import (
+    OFF_TASK_APP,
+    PLANNED_CLOSED,
+    PLANNED_IS_TERMINAL,
+    PLANNED_REPLACED,
+    TARGET_NOT_IN_FRONT,
+)
 from freefall.brain.planned_window import PlannedWindow, keeps_window
 from freefall.commands import parse_line
 from freefall.decide.fake import FakeDecider
@@ -34,14 +40,32 @@ from test_stop_before_send import build, dispatch
 BROWSER, TERMINAL, SEARCH, FLYOUT, OTHER, CHARMAP = 100, 200, 300, 400, 500, 600
 # Windows by id -> owner pid. B2 and DIALOG are other windows of the browser.
 B, B2, DIALOG, T, S, P, O = 11, 12, 13, 21, 31, 41, 51
-WINDOWS = {B: BROWSER, B2: BROWSER, DIALOG: BROWSER, T: TERMINAL, S: SEARCH, P: FLYOUT, O: OTHER}
+# Store apps (#874 live run): Settings (SET) and Windows Security (SEC) are
+# frames of one ApplicationFrameHost process; each hosts its own app process.
+FRAMEHOST, SETTINGS_APP, SECURITY_APP = 700, 710, 720
+SET, SEC = 71, 72
+WINDOWS = {
+    B: BROWSER,
+    B2: BROWSER,
+    DIALOG: BROWSER,
+    T: TERMINAL,
+    S: SEARCH,
+    P: FLYOUT,
+    O: OTHER,
+    SET: FRAMEHOST,
+    SEC: FRAMEHOST,
+}
 BUNDLES = {
     BROWSER: "msedge.exe",
     TERMINAL: "windowsterminal.exe",
     SEARCH: "searchhost.exe",
     FLYOUT: "shellexperiencehost.exe",
     OTHER: "notepad.exe",
+    FRAMEHOST: "applicationframehost.exe",
+    SETTINGS_APP: "systemsettings.exe",
+    SECURITY_APP: "sechealthui.exe",
 }
+HOSTED = {SET: SETTINGS_APP, SEC: SECURITY_APP}
 KINDS = {S: "search", P: "popup"}
 
 
@@ -124,8 +148,17 @@ class FakeScreen:
     def window_title(self, win, pid):
         return TITLES.get(win, "") if self.windows.get(win) == pid else None
 
+    def hosted_pid(self, win, pid):
+        return HOSTED.get(win) if self.windows.get(win) == pid else None
 
-TITLES = {B: "Freefall - Microsoft Edge", T: "Windows PowerShell", O: "notes.txt - Notepad"}
+
+TITLES = {
+    B: "Freefall - Microsoft Edge",
+    T: "Windows PowerShell",
+    O: "notes.txt - Notepad",
+    SET: "Settings",
+    SEC: "Windows Security",
+}
 
 
 class PidOnly:
@@ -262,14 +295,163 @@ def test_before_this_fix_those_lines_were_refused_or_went_to_the_wrong_window(ca
         assert t.extra["error"] != "" and ks.stopped
 
 
-def test_an_unbound_line_keeps_the_prompt_text():
-    # No binding (the click was never seen in front): the prompt is as before.
+def test_an_unbound_keyboard_line_names_where_its_keys_go():
+    # #870: no binding (the click was never seen in front at a keyboard line),
+    # so the keys go to the app in front at the prompt, as on main; the
+    # prompt now names that app and window. Before #870 it named none.
     screen = FakeScreen(front=T, at=B)
     brain, sink, ks, sent, printed = screen_brain(screen)
     dispatch(brain, "click 10 10")
-    run_lines(brain, ["press return"])
-    assert sink.shown[0].startswith("\n[confirm] " + describe_command(parse_line("press return")) + "  (")
+    t = run_lines(brain, ["press return"])
+    assert brain._bound is None
+    cmd = describe_command(parse_line("press return"))
+    assert sink.shown[0].startswith(f"\n[confirm] {cmd} into msedge.exe, Freefall - Microsoft Edge  (")
+    assert sent[-1] == B and "error" not in t.extra
+
+
+def test_an_unbound_click_line_keeps_the_prompt_text():
+    # A confirmed click sends no keys: its prompt names no window, as before.
+    screen = FakeScreen(front=B, at=B)
+    brain, sink, ks, sent, printed = screen_brain(screen)
+    run_lines(brain, ["click 10 10"])
+    assert sink.shown[0].startswith("\n[confirm] " + describe_command(parse_line("click 10 10")) + "  (")
     assert " into " not in sink.shown[0]
+
+
+# ------------------------------------------------ #870: unbound lines and the task app
+def test_unbound_line_with_another_app_in_front_is_refused():
+    # The Character Map case without a binding: the click landed on the
+    # browser (the task app) but was never seen in front at a keyboard line,
+    # and another app's window is in front when the prompt opens. Main typed
+    # into that window; now the line is refused, and the prompt said where the
+    # keys would have gone.
+    screen = FakeScreen(front=T, at=B)
+    brain, sink, ks, sent, printed = screen_brain(screen)
+    dispatch(brain, "click 10 10")
+    screen.front_win = O
+    t = run_lines(brain, ["press return"])
+    assert brain._bound is None
+    assert " into notepad.exe, notes.txt - Notepad  (" in sink.shown[0]
+    assert [s for s, _ in sink.sent] == ["click 10 10"] and screen.activated == [] and screen.apps_activated == []
+    assert t.extra["error"] == OFF_TASK_APP and ks.stopped
+
+
+def test_the_same_unbound_run_on_main_types_into_the_other_app():
+    screen = FakeScreen(front=T, at=B)
+    brain, sink, ks, sent, printed = screen_brain(screen, windows=False)
+    dispatch(brain, "click 10 10")
+    screen.front_win = O
+    run_lines(brain, ["press return"])
+    assert [s for s, _ in sink.sent] == ["click 10 10", "press return"] and sent[-1] == O
+
+
+def store_screen(clicked):
+    # Both Store frames belong to the one host process; an app-level
+    # activation of that process brings Windows Security's frame first.
+    return FakeScreen(front=T, at=clicked, order=(SEC, SET))
+
+
+def test_store_app_click_then_another_store_app_in_front_is_refused():
+    # #874 live run: a click in Windows Security, then Settings in front when
+    # the prompt opens. Both are frames of ApplicationFrameHost, so the
+    # app-level check passed and the line went into Settings. The task app of
+    # a Store app is now its frame window: refused, and the prompt names the
+    # hosted app, not the frame host.
+    screen = store_screen(SEC)
+    brain, sink, ks, sent, printed = screen_brain(screen)
+    dispatch(brain, "click 10 10")
+    screen.front_win = SET
+    t = run_lines(brain, ["press return"])
+    assert brain._bound is None
+    assert " into systemsettings.exe, Settings  (" in sink.shown[0]
+    assert [s for s, _ in sink.sent] == ["click 10 10"] and screen.activated == [] and screen.apps_activated == []
+    assert t.extra["error"] == OFF_TASK_APP and ks.stopped
+
+
+def test_store_app_click_then_the_same_store_app_sends_to_its_frame():
+    # A click in Settings, Settings still in front at the prompt: sent, and
+    # brought back by its frame window, never by the host process (whose
+    # first window here is Windows Security).
+    screen = store_screen(SET)
+    brain, sink, ks, sent, printed = screen_brain(screen)
+    dispatch(brain, "click 10 10")
+    t = run_lines(brain, ["press return"])
+    assert brain._bound is None
+    assert " into systemsettings.exe, Settings  (" in sink.shown[0]
+    assert screen.activated == [SET] and screen.apps_activated == []
+    assert sent[-1] == SET and "error" not in t.extra and not ks.stopped
+
+
+@pytest.mark.parametrize(
+    "clicked, in_front, refused",
+    [
+        pytest.param(B, B, False, id="browser_then_browser"),
+        pytest.param(B, SET, True, id="browser_then_settings"),
+        pytest.param(SET, O, True, id="settings_then_notepad"),
+    ],
+)
+def test_a_non_store_app_keeps_the_app_level_check(clicked, in_front, refused):
+    # Only a Store frame is compared by window: an ordinary app is still the
+    # app (pid), refocused at app level as before, and an app of the other
+    # kind in front is refused either way.
+    screen = FakeScreen(front=T, at=clicked)
+    brain, sink, ks, sent, printed = screen_brain(screen)
+    dispatch(brain, "click 10 10")
+    screen.front_win = in_front
+    t = run_lines(brain, ["press return"])
+    if refused:
+        assert t.extra["error"] == OFF_TASK_APP and screen.activated == [] and screen.apps_activated == []
+    else:
+        assert "error" not in t.extra and sent[-1] == B
+        assert screen.activated == [] and screen.apps_activated == [BROWSER]
+        assert " into msedge.exe, Freefall - Microsoft Edge  (" in sink.shown[0]
+
+
+@pytest.mark.parametrize(
+    "lines",
+    [
+        pytest.param(["press cmd+space", 'type "x"', "press return"], id="no_click_at_all"),
+        pytest.param(["click 10 10", "press option+tab", "press return"], id="keyboard_app_switch_after_the_click"),
+        pytest.param(["click 10 10", "press cmd+o", "press return"], id="shortcut_that_may_open_a_window"),
+    ],
+)
+def test_no_task_app_known_behaves_as_main(lines):
+    # No task app (no click, or a line since that may have brought another
+    # app forward): the refocus is main's, so the outcome is main's. Refusing
+    # here would cost working runs (an app opened from the keyboard, then a
+    # confirmed line in it), so it behaves as main.
+    def run(windows):
+        screen = FakeScreen(front=T, at=B)
+        brain, sink, ks, sent, printed = screen_brain(screen, windows=windows)
+        for line in lines[:-1]:
+            dispatch(brain, line)
+        screen.front_win = O
+        t = run_lines(brain, lines[-1:])
+        return [s for s, _ in sink.sent], sent, t.extra.get("error"), ks.stopped
+
+    assert run(True) == run(False)
+
+
+def test_a_click_on_no_app_window_leaves_no_task_app():
+    # A click on the taskbar or the desktop names no app: as main.
+    screen = FakeScreen(front=T, at=None)
+    brain, sink, ks, sent, printed = screen_brain(screen)
+    dispatch(brain, "click 10 10")
+    assert brain._task_win is None
+
+
+def test_the_task_app_follows_the_last_click_and_drops_on_app_switches():
+    screen = FakeScreen(front=T, at=B)
+    brain, sink, ks, sent, printed = screen_brain(screen)
+    dispatch(brain, "click 10 10")
+    assert brain._task_win == (B, BROWSER)
+    dispatch(brain, 'type "x"')
+    assert brain._task_win == (B, BROWSER)  # text stays in the window
+    dispatch(brain, "press option+tab")
+    assert brain._task_win is None
+    screen.at = O
+    dispatch(brain, "click 10 10")
+    assert brain._task_win == (O, OTHER)
 
 
 def test_confirm_prompt_text():
@@ -697,6 +879,9 @@ class FakeKernel32:
         FLYOUT: r"C:\Windows\SystemApps\ShellExperienceHost.exe",
         OTHER: r"C:\Windows\explorer.exe",
         CHARMAP: r"C:\Windows\System32\charmap.exe",
+        FRAMEHOST: r"C:\Windows\System32\ApplicationFrameHost.exe",
+        SETTINGS_APP: r"C:\Windows\ImmersiveControlPanel\SystemSettings.exe",
+        SECURITY_APP: r"C:\Windows\SystemApps\Microsoft.SecHealthUI\SecHealthUI.exe",
     }
 
     def GetCurrentThreadId(self):
@@ -862,6 +1047,50 @@ def test_character_map_in_front_at_the_prompt_never_gets_the_line(monkeypatch, r
         assert user32.set_foreground == [0x50] and sent[-1] == 0x50  # main: the Return went into Character Map
 
 
+@pytest.mark.parametrize("reader", ["window_readers", "pid_only_main"])
+def test_unbound_line_with_character_map_in_front_is_refused_through_the_real_reader(monkeypatch, reader):
+    # #870: the same desktop, but the line is unbound (the Return comes right
+    # after the click, so the click was never seen in front at a keyboard
+    # line). The prompt names Character Map and the line is refused;
+    # Character Map is never activated. Main typed the Return into it.
+    user32 = fake_windows(monkeypatch, desktop=CHARMAP_DESKTOP, foreground=0x20)
+    real = focus.WindowsFrontApp()
+    app = real if reader == "window_readers" else PidOnly(real)
+    shown: list[str] = []
+
+    async def confirm(cmd, verdict):
+        shown.append(confirm_prompt(cmd, verdict))
+        user32.foreground = 0x20
+        return True
+
+    brain, gate, sink, ks = build(risk=0, confirm=confirm)
+    brain.table = parse_table(payload(dict(FIELD, role="AXSearchField")))
+    brain.front_app = app
+    brain._answers_at_terminal = lambda: True
+    sent: list[int] = []
+    execute = sink.execute
+
+    async def recording(cmd, frame):
+        sent.append(user32.foreground)
+        res = await execute(cmd, frame)
+        if cmd.verb == "click":
+            user32.foreground = 0x10
+        return res
+
+    sink.execute = recording
+    dispatch(brain, "click 900 500")
+    user32.foreground = 0x50  # Character Map comes forward before the prompt
+    ask(brain)
+    t = dispatch(brain, "press return")
+    if reader == "window_readers":
+        assert " into charmap.exe, Character Map  (" in shown[0]
+        assert [s for s, _ in sink.sent] == ["click 900 500"] and user32.set_foreground == []
+        assert t.extra["error"] == OFF_TASK_APP and ks.stopped
+    else:
+        assert " into " not in shown[0]
+        assert user32.set_foreground == [0x50] and sent[-1] == 0x50
+
+
 # ------------------------------------------------ macOS: the real MacFrontApp on a fake window list
 def test_mac_window_readers(monkeypatch):
     rows = [
@@ -914,3 +1143,113 @@ def test_mac_window_readers(monkeypatch):
     assert app.window_title(4, BROWSER) == "Freefall - Google Chrome"
     assert app.window_title(5, TERMINAL) == ""  # no name (or no Screen Recording): untitled
     assert app.window_title(4, TERMINAL) is None and app.window_title(77, BROWSER) is None
+
+
+class StoreUser32(FakeUser32):
+    """FakeUser32 with Store app frames: each frame (owned by the frame host)
+    has a CoreWindow child owned by the app it hosts."""
+
+    CORE = {0x7F: SECURITY_APP, 0x8F: SETTINGS_APP}  # child hwnd -> hosted app
+    PARENT = {0x70: 0x7F, 0x80: 0x8F}  # frame -> its CoreWindow child
+    TITLES = {**FakeUser32.TITLES, 0x70: "Windows Security", 0x80: "Settings"}
+
+    def GetWindowThreadProcessId(self, hwnd, pid_ref):
+        hwnd = hwnd.value if hasattr(hwnd, "value") else hwnd
+        if hwnd in self.CORE:
+            if pid_ref is not None:
+                pid_ref._obj.value = self.CORE[hwnd]
+            return 1
+        return super().GetWindowThreadProcessId(hwnd, pid_ref)
+
+    def FindWindowExW(self, parent, after, cls, title):
+        assert cls == focus.CORE_WINDOW_CLASS
+        return self.PARENT.get(parent)
+
+
+def store_windows(monkeypatch, desktop, foreground):
+    user32 = fake_windows(monkeypatch, desktop=desktop, foreground=foreground)
+    user32.__class__ = StoreUser32
+    return user32
+
+
+def test_windows_hosted_pid_reads_the_store_app_behind_its_frame(monkeypatch):
+    store_windows(monkeypatch, STORE_SECURITY_CLICKED, 0x20)
+    app = focus.WindowsFrontApp()
+    assert app.hosted_pid(0x80, FRAMEHOST) == SETTINGS_APP and app.bundle_id(SETTINGS_APP) == "systemsettings.exe"
+    assert app.hosted_pid(0x70, FRAMEHOST) == SECURITY_APP
+    assert app.hosted_pid(0x10, BROWSER) is None  # not a frame host: unchanged
+    StoreUser32.PARENT, saved = {}, StoreUser32.PARENT
+    try:
+        assert app.hosted_pid(0x80, FRAMEHOST) is None  # minimized or suspended: no CoreWindow child
+    finally:
+        StoreUser32.PARENT = saved
+
+
+# The #874 live run (Windows 11): Windows Security and Settings, both frames
+# of ApplicationFrameHost. The click lands on the large frame.
+STORE_SECURITY_CLICKED = [
+    (0x80, FRAMEHOST, "ApplicationFrameWindow", CAPTION, 0, (0, 0, 400, 300)),
+    (0x20, TERMINAL, "CASCADIA_HOSTING_WINDOW_CLASS", CAPTION, 0, (1100, 0, 1280, 400)),
+    (0x70, FRAMEHOST, "ApplicationFrameWindow", CAPTION, 0, (0, 0, 1280, 800)),
+]
+STORE_SETTINGS_CLICKED = [
+    (0x70, FRAMEHOST, "ApplicationFrameWindow", CAPTION, 0, (0, 0, 400, 300)),
+    (0x20, TERMINAL, "CASCADIA_HOSTING_WINDOW_CLASS", CAPTION, 0, (1100, 0, 1280, 400)),
+    (0x80, FRAMEHOST, "ApplicationFrameWindow", CAPTION, 0, (0, 0, 1280, 800)),
+]
+
+
+@pytest.mark.parametrize(
+    "desktop, clicked, in_front",
+    [
+        pytest.param(STORE_SECURITY_CLICKED, 0x70, 0x80, id="security_then_settings_in_front"),
+        pytest.param(STORE_SETTINGS_CLICKED, 0x80, 0x80, id="settings_then_settings_in_front"),
+    ],
+)
+@pytest.mark.parametrize("reader", ["window_readers", "pid_only_main"])
+def test_store_apps_through_the_real_reader(monkeypatch, desktop, clicked, in_front, reader):
+    # #874: the task app of a Store app is its frame. Another Store app's
+    # frame in front at the prompt: refused, never activated. The same frame:
+    # sent to it. Main (pid only) sends both, to the host's topmost frame.
+    user32 = store_windows(monkeypatch, desktop, 0x20)
+    real = focus.WindowsFrontApp()
+    app = real if reader == "window_readers" else PidOnly(real)
+    shown: list[str] = []
+
+    async def confirm(cmd, verdict):
+        shown.append(confirm_prompt(cmd, verdict))
+        user32.foreground = 0x20
+        return True
+
+    brain, gate, sink, ks = build(risk=0, confirm=confirm)
+    brain.table = parse_table(payload(dict(FIELD, role="AXSearchField")))
+    brain.front_app = app
+    brain._answers_at_terminal = lambda: True
+    sent: list[int] = []
+    execute = sink.execute
+
+    async def recording(cmd, frame):
+        sent.append(user32.foreground)
+        res = await execute(cmd, frame)
+        if cmd.verb == "click":
+            user32.foreground = clicked
+        return res
+
+    sink.execute = recording
+    dispatch(brain, "click 900 500")  # lands on the large frame
+    user32.foreground = in_front
+    ask(brain)
+    t = dispatch(brain, "press return")
+    if reader == "pid_only_main":
+        assert " into " not in shown[0]
+        # main activates the host process's first frame in the z-order list
+        top = desktop[0][0]
+        assert "error" not in t.extra and user32.set_foreground == [top] and sent[-1] == top
+    elif clicked != in_front:
+        assert " into systemsettings.exe, Settings  (" in shown[0]
+        assert [s for s, _ in sink.sent] == ["click 900 500"] and user32.set_foreground == []
+        assert t.extra["error"] == OFF_TASK_APP and ks.stopped
+    else:
+        assert " into systemsettings.exe, Settings  (" in shown[0]
+        assert user32.set_foreground == [0x80] and sent[-1] == 0x80
+        assert "error" not in t.extra and not ks.stopped

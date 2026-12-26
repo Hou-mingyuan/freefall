@@ -77,14 +77,35 @@ import Testing
         #expect(s.overlay?.drawing.store.items.count == 1)
     }
 
-    @Test func limitsOnScreen() async {
+    @Test func limitsOnScreen() async throws {
         let (s, done, _) = session()
         await run(s, done, (0...DrawLimits.maxKept).map { "box 10 10 20 20 @k\($0) keep" })
         let errors = done.value.compactMap(\.1.error)
         #expect(errors.count == 1 && errors[0].hasPrefix("draw_limit"))
         #expect(s.overlay?.drawing.store.board.kept == DrawLimits.maxKept)
+        // A drawing that is not kept fades after DrawLimits.life on the real
+        // clock, so on a slow runner the oldest circles may be gone before the
+        // count. What must hold at any speed: every circle is drawn (a full
+        // screen pushes out the oldest, never refuses), the kept ones stay,
+        // and the circles left are the newest ones, in order.
+        let t0 = BuddyModel.now
         await run(s, done, (0..<30).map { "circle 100 100 \($0 + 5)" })
-        #expect(s.overlay?.drawing.store.items.count == DrawLimits.maxOnScreen)
+        let elapsed = BuddyModel.now - t0
+        #expect(done.value.suffix(30).allSatisfy { $0.1.ok }, "\(done.value.suffix(30).compactMap(\.1.error))")
+        let store = try #require(s.overlay?.drawing.store)
+        #expect(store.board.kept == DrawLimits.maxKept)
+        #expect(store.items.count <= DrawLimits.maxOnScreen)
+        // Each circle is 1 pt wider than the one before (1 px radius = 0.5 pt).
+        let widths = store.items.filter { !$0.keep }.map { Double($0.place.rect.width) }
+        let newest = try #require(widths.last)
+        #expect(abs(newest - 34) < 0.01, "the newest circle must stay: \(widths)")
+        #expect(!widths.isEmpty && widths.count <= DrawLimits.maxOnScreen - DrawLimits.maxKept)
+        #expect(widths.enumerated().allSatisfy { abs($0.element - (newest - Double(widths.count - 1 - $0.offset))) < 0.01 },
+                "\(widths)")
+        // Faster than one life: nothing has faded, so the screen is exactly full.
+        if elapsed < DrawLimits.life {
+            #expect(store.items.count == DrawLimits.maxOnScreen, "elapsed \(elapsed) s")
+        }
     }
 
     @Test func pausedDrawingRefusesAndTellsTheBrain() async {
