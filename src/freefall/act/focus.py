@@ -17,6 +17,11 @@ the main run loop, which the CLI does not run, so it can be stale. On
 Windows it is the foreground window's process (`WindowsFrontApp`). Other
 platforms have no reader (`make_front_app` returns None): no target is
 recorded and keyboard lines go to whichever app has focus, as before.
+
+Public #3172: both readers also read windows (`window_at`, `front_window`,
+`window_alive`, `activate_window`; `bring_window_to_front`), so the brain can
+bind a keyboard line to the window the planner's last click landed on
+(brain/planned_window.py) and bring back that exact window, not only its app.
 """
 
 from __future__ import annotations
@@ -63,6 +68,20 @@ class FrontApp(Protocol):
     # None` names a short-lived surface in front ("search", "menu", "popup"),
     # one that closes when the user clicks elsewhere; None for a normal window
     # or when it cannot be read.
+    #
+    # Optional (public #3172, the planned window), read with getattr; all
+    # five or none are used. A window is `(window id, pid)`.
+    # - `window_at(x, y) -> Window | None`: the top-level app window under a
+    #   global point (what a click there lands on); None for the taskbar,
+    #   the desktop, a menu or popup, or when it cannot be read.
+    # - `front_window() -> Window | None`: the window in front.
+    # - `window_alive(win, pid) -> bool`: the window still exists and is
+    #   still that process's.
+    # - `activate_window(win, pid) -> bool`: ask for that window to come to
+    #   the front.
+    # - `window_title(win, pid) -> str | None`: the window's title for the
+    #   prompt ("" when it has none); None when it is gone or not that
+    #   process's.
 
 
 # Public #3172: what a short-lived surface in front is called, by the
@@ -134,6 +153,88 @@ class MacFrontApp:
         bundle = self.bundle_id(pid) if pid is not None else None
         return MAC_TRANSIENT_BUNDLES.get(bundle.lower()) if bundle else None
 
+    # Public #3172, the planned window. Quartz's window list (no Screen
+    # Recording needed for ids, owners, layers and bounds), front to back.
+    def _windows(self, win: int = 0) -> list:
+        """On-screen windows (no desktop), or with `win` that one window
+        alone, on screen or not."""
+        try:
+            import Quartz as Q
+
+            if win:
+                return list(Q.CGWindowListCopyWindowInfo(Q.kCGWindowListOptionIncludingWindow, win) or [])
+            option = Q.kCGWindowListOptionOnScreenOnly | Q.kCGWindowListExcludeDesktopElements
+            return list(Q.CGWindowListCopyWindowInfo(option, 0) or [])
+        except Exception:
+            return []
+
+    @staticmethod
+    def _row(w) -> tuple[int, int, int, float, dict] | None:
+        try:
+            return (
+                int(w["kCGWindowNumber"]),
+                int(w["kCGWindowOwnerPID"]),
+                int(w.get("kCGWindowLayer", 0)),
+                float(w.get("kCGWindowAlpha", 1.0)),
+                dict(w.get("kCGWindowBounds") or {}),
+            )
+        except Exception:
+            return None
+
+    def window_at(self, x: float, y: float) -> tuple[int, int] | None:
+        """The topmost visible window under a global point; None when it is
+        not a normal app window (layer 0: not the menu bar, the Dock, a menu
+        or a panel) or is Spotlight, Control Center or Notification Center."""
+        for w in self._windows():
+            row = self._row(w)
+            if row is None:
+                continue
+            num, pid, layer, alpha, b = row
+            if alpha <= 0:
+                continue
+            bx, by = float(b.get("X", 0)), float(b.get("Y", 0))
+            if not (bx <= x < bx + float(b.get("Width", 0)) and by <= y < by + float(b.get("Height", 0))):
+                continue
+            if layer != 0:
+                return None
+            bundle = self.bundle_id(pid)
+            if bundle is not None and bundle.lower() in MAC_TRANSIENT_BUNDLES:
+                return None
+            return num, pid
+        return None
+
+    def front_window(self) -> tuple[int, int] | None:
+        """The front app's topmost normal window."""
+        pid = self.front_pid()
+        if pid is None:
+            return None
+        for w in self._windows():
+            row = self._row(w)
+            if row is not None and row[1] == pid and row[2] == 0 and row[3] > 0:
+                return row[0], pid
+        return None
+
+    def window_alive(self, win: int, pid: int) -> bool:
+        rows = self._windows(win) if win else []
+        return any((row := self._row(w)) is not None and row[0] == win and row[1] == pid for w in rows)
+
+    def activate_window(self, win: int, pid: int) -> bool:
+        """macOS activates apps, not windows: the app comes forward and the
+        caller reads back that this window is its front window."""
+        return self.window_alive(win, pid) and self.activate(pid)
+
+    def window_title(self, win: int, pid: int) -> str | None:
+        """kCGWindowName, "" when the window has none or Screen Recording
+        is not granted (macOS then leaves names out)."""
+        for w in self._windows(win) if win else []:
+            row = self._row(w)
+            if row is not None and row[0] == win and row[1] == pid:
+                try:
+                    return str(w.get("kCGWindowName") or "")
+                except Exception:
+                    return ""
+        return None
+
     def open_app(self, pid: int) -> bool:
         """`/usr/bin/open -b <bundle id>`: a fixed argv, no shell. If several
         instances share the bundle id, another may come forward; the caller
@@ -199,6 +300,14 @@ def _win32() -> SimpleNamespace:
     user32.GetWindowLongW.restype = wintypes.LONG
     user32.GetGUIThreadInfo.argtypes = [wintypes.DWORD, ctypes.POINTER(GUITHREADINFO)]
     user32.GetGUIThreadInfo.restype = wintypes.BOOL
+    user32.WindowFromPoint.argtypes = [wintypes.POINT]
+    user32.WindowFromPoint.restype = wintypes.HWND
+    user32.GetAncestor.argtypes = [wintypes.HWND, wintypes.UINT]
+    user32.GetAncestor.restype = wintypes.HWND
+    user32.IsWindow.argtypes = [wintypes.HWND]
+    user32.IsWindow.restype = wintypes.BOOL
+    user32.GetWindowTextW.argtypes = [wintypes.HWND, wintypes.LPWSTR, ctypes.c_int]
+    user32.GetWindowTextW.restype = ctypes.c_int
     return SimpleNamespace(
         ctypes=ctypes,
         wintypes=wintypes,
@@ -220,6 +329,10 @@ WS_EX_TOOLWINDOW = 0x00000080
 GUI_INMENUMODE = 0x00000004
 GUI_POPUPMENUMODE = 0x00000010
 MENU_CLASS = "#32768"
+GA_ROOT = 2
+# Public #3172: shell surfaces a click can land on that are not an app window
+# a line is planned for: the taskbars and the desktop.
+SHELL_CLASSES = frozenset({"Shell_TrayWnd", "Shell_SecondaryTrayWnd", "Progman", "WorkerW"})
 
 
 class WindowsFrontApp:
@@ -335,6 +448,121 @@ class WindowsFrontApp:
         except Exception:
             return None
         return None
+
+    # Public #3172, the planned window: an HWND and its process.
+    def _app_window(self, hwnd) -> bool:
+        """A window a line can be planned for: not a taskbar or the desktop,
+        not a menu, not a popup (no title bar, owned or a tool window), and
+        not the Start menu, its search or a shell flyout."""
+        w = _win32()
+        buf = w.ctypes.create_unicode_buffer(256)
+        if not w.user32.GetClassNameW(hwnd, buf, 256) or buf.value in SHELL_CLASSES or buf.value == MENU_CLASS:
+            return False
+        style = w.user32.GetWindowLongW(hwnd, GWL_STYLE) & 0xFFFFFFFF
+        ex = w.user32.GetWindowLongW(hwnd, GWL_EXSTYLE) & 0xFFFFFFFF
+        owned = bool(w.user32.GetWindow(hwnd, GW_OWNER)) or bool(ex & WS_EX_TOOLWINDOW)
+        if style & WS_POPUP and not style & WS_CAPTION and owned:
+            return False
+        pid = self._pid_of(hwnd)
+        return pid is not None and (self.bundle_id(pid) or "") not in WINDOWS_TRANSIENT_EXES
+
+    def window_at(self, x: float, y: float) -> tuple[int, int] | None:
+        try:
+            w = _win32()
+            hwnd = w.user32.WindowFromPoint(w.wintypes.POINT(int(round(x)), int(round(y))))
+            root = w.user32.GetAncestor(hwnd, GA_ROOT) if hwnd else None
+            if not root or not self._app_window(root):
+                return None
+            pid = self._pid_of(root)
+            return (int(root), pid) if pid else None
+        except Exception:
+            return None
+
+    def front_window(self) -> tuple[int, int] | None:
+        try:
+            hwnd = _win32().user32.GetForegroundWindow()
+            pid = self._pid_of(hwnd) if hwnd else None
+            return (int(hwnd), pid) if pid else None
+        except Exception:
+            return None
+
+    def window_alive(self, win: int, pid: int) -> bool:
+        try:
+            w = _win32()
+            return bool(w.user32.IsWindow(win)) and bool(w.user32.IsWindowVisible(win)) and self._pid_of(win) == pid
+        except Exception:
+            return False
+
+    def activate_window(self, win: int, pid: int) -> bool:
+        """`activate` for one HWND: restored if minimized, then
+        SetForegroundWindow with the input thread attached for the call."""
+        try:
+            w = _win32()
+            if not self.window_alive(win, pid):
+                return False
+            if w.user32.IsIconic(win):
+                w.user32.ShowWindow(win, SW_RESTORE)
+            me = w.kernel32.GetCurrentThreadId()
+            front = w.user32.GetForegroundWindow()
+            theirs = w.user32.GetWindowThreadProcessId(front, None) if front else 0
+            attached = bool(theirs) and theirs != me and bool(w.user32.AttachThreadInput(me, theirs, True))
+            try:
+                return bool(w.user32.SetForegroundWindow(win))
+            finally:
+                if attached:
+                    w.user32.AttachThreadInput(me, theirs, False)
+        except Exception:
+            return False
+
+    def window_title(self, win: int, pid: int) -> str | None:
+        """The title bar text (GetWindowTextW, at most 255 characters)."""
+        try:
+            w = _win32()
+            if not self.window_alive(win, pid):
+                return None
+            buf = w.ctypes.create_unicode_buffer(256)
+            w.user32.GetWindowTextW(win, buf, 256)
+            return buf.value
+        except Exception:
+            return None
+
+
+WINDOW_READERS = ("window_at", "front_window", "window_alive", "activate_window", "window_title")
+
+
+def window_readers(front: FrontApp | None) -> bool:
+    """The front app reader reads windows, not only apps (public #3172)."""
+    return front is not None and all(callable(getattr(front, name, None)) for name in WINDOW_READERS)
+
+
+def bring_window_to_front(
+    front,
+    win: tuple[int, int],
+    timeout_s: float = REFOCUS_TIMEOUT_S,
+    poll_s: float = REFOCUS_POLL_S,
+    sleep: Callable[[float], None] = time.sleep,
+) -> str | None:
+    """`bring_to_front` for one window (public #3172; `front` has the window
+    readers): returns how it got there ("already", "activate", "open") only
+    once the window in front has been read back as `win`; None if the window
+    is gone or never came."""
+    if front.front_window() == win:
+        return "already"
+    if not front.window_alive(*win):
+        return None
+
+    def read_back() -> bool:
+        for _ in range(max(1, round(timeout_s / poll_s))):
+            sleep(poll_s)
+            if front.front_window() == win:
+                return True
+        return False
+
+    if front.activate_window(*win) and read_back():
+        return "activate"
+    if front.open_app(win[1]) and read_back():
+        return "open"
+    return None
 
 
 def bring_to_front(

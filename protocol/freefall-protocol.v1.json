@@ -444,7 +444,7 @@
         "task_id": {"type": "string", "description": "Only while a Drive ask's yes holds (drive.task active true): the task.updated task_id this Drive line belongs to. The client runs a line with mode drive in a Background session only when this matches the task it allowed, else it refuses with mode_unavailable."},
         "confirmed": {"description": "The user said yes to this line (the brain asked first). A client refuses to type into a password field without it, with `secure_field` and nothing typed; the brain then asks and sends the line again with this flag.",
                       "type": "boolean"},
-        "activate": {"description": "Only with a Background `open` of a plain app or folder name that is the whole task: bring that app or folder forward (never a link or mail draft; ignored in dry-run and Guide). The brain counts the task done only when a fresh client.state names it in front. A client that cannot activate ignores it.",
+        "activate": {"description": "Only with a Background `open` of a plain app or folder name that is the whole task (an instant open, or the final open of a planner task that only opened apps or folders): bring that app or folder forward (never a link or mail draft; ignored in dry-run and Guide). The brain counts the task done only when a fresh client.state names it in front. A client that cannot activate ignores it.",
                      "type": "boolean"},
         "image": {"description": "Only with a `copy X Y W H` line: that region of frame `frame_seq`, cut by the brain, for the client to put on the clipboard.",
                   "type": "object", "required": ["png"], "additionalProperties": false,

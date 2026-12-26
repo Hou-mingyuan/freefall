@@ -125,7 +125,10 @@ from .terminal import ask_line
 #   substitution (`curl x > >(sh)`, `curl -o >(bash) x`);
 # - handed to a shell, eval or source through $(...), `...`, <(...) or zsh's
 #   =(...), wherever the fetch sits inside it (`sh -c "$(curl x)"`,
-#   `sh -c "$(echo; curl x)"`, `bash <(exec curl x)`, `zsh =(curl x)`).
+#   `sh -c "$(echo; curl x)"`, `bash <(exec curl x)`, `zsh =(curl x)`);
+# - saved to a file and run by a later command on the same text
+#   (`curl -o a.sh x; bash a.sh`, `wget -O a.sh x && sh a.sh`,
+#   `curl -O x/a.sh && chmod +x a.sh && ./a.sh`): see runs_downloaded_file.
 # The shell name ends at a word boundary, so checking a download
 # (`curl x | shasum`) is not denied. The pipe scan stops at a line break, so
 # prose or a Markdown table that mentions curl and bash on different lines is
@@ -167,10 +170,11 @@ _STDIN_INTERP = (
     rf"(?:\s++(?:-(?:c|command|f|file)\s++)?{_STDIN}|{_END})"
 )
 # Programs that run the command after them: `| env -i sh`, `| xargs -0 sh -c`,
-# `| arch -arm64 sh`, `| flock /tmp/l sh`.
+# `| arch -arm64 sh`, `| flock /tmp/l sh`, `| parallel sh`, `| taskset 1
+# sh`, `| unshare -r sh`.
 _WRAP = (
     r"(?:env|command|exec|nohup|xargs|busybox|nice|setsid|time|stdbuf|timeout|sudo|doas|"
-    r"caffeinate|unbuffer|arch|ionice|chrt|flock)"
+    r"caffeinate|unbuffer|arch|ionice|chrt|flock|parallel|taskset|unshare)"
 )
 _PIPE = r"(?<!\|)(?<!\|\s)\|(?!\|)&?"
 # The path before a wrapper or shell: anything up to its last /, except
@@ -1516,6 +1520,118 @@ def normalize_for_deny_v1(text: str) -> str:
     return re.sub(r"\\(?=[A-Za-z0-9])", "", out)
 
 
+# Download, then run the file in a later command: `curl -o a.sh x; bash a.sh`,
+# `wget -O a.sh x && sh a.sh`, `curl -O x/a.sh && chmod +x a.sh && ./a.sh`.
+# Only the places a download is saved to count as saved names, in a command
+# with curl or wget in it: the -o/-O target (also `-oa.sh`, `-fsSLo a.sh`,
+# `--output-document=a.sh`), a `> a.sh` or `| tee a.sh` target, and the last
+# part of a URL path in the curl or wget stage, which curl -O and wget save
+# to. A later command runs one when a pipeline stage starts (after wrappers
+# such as env, nohup or timeout 5) with a shell, python, perl, ruby, node,
+# php, osascript, source or `.` whose first argument is that file, or with
+# the file as a path (`./a.sh`, `/tmp/a.sh`). Reading the file (`cat
+# file.json`), running a local script on it (`python3 parse.py file.json`)
+# or prose that names curl (`curl is great; python is better`) is not
+# denied. The check stops at a line break, as the pipe scan in DENY_TEXT
+# does. Names compare by their last path part, ASCII letters folded.
+# Plain Python, not one more regex: matching a saved name against a later
+# command needs a backreference, which can go quadratic at the
+# 2,000-character `type` cap. One pass, so the cost is linear. ASCII
+# classes only, so the Rust gate (clients/brain/gate/src/deny.rs,
+# runs_downloaded_file) reads words the same way.
+_LINE_SPLIT = re.compile(r"[\r\n]+")
+_COMMAND_LIST_SPLIT = re.compile(r"[;&]+")
+_WORD = re.compile(r"""[^ \t\n\r\f\v'"<>|]+""")
+_SAVE_TOKEN = re.compile(r"""[^ \t\n\r\f\v'"<>|]+|>""")
+_FETCH_NAMES = frozenset({"curl", "wget"})
+_OUTPUT_OPTION = re.compile(r"-[A-Za-z0-9]*[oO]|--output|--output-document")
+_ATTACHED_OUTPUT = re.compile(r"--(?:output|output-document)=(.+)|-[A-Za-z0-9]*?[oO](.+)")
+_RUNNER_NAME = re.compile(
+    r"(?:(?:ba|z|da|k|a|c|tc|mk|ya)?sh|fish|python[0-9.]*|perl[0-9.]*|ruby|node(?:js)?|php[0-9.]*|osascript|source|\.)",
+    re.I | re.A,
+)
+_WRAP_NAME = re.compile(_WRAP, re.I | re.A)
+_WRAP_ARG = re.compile(r"[A-Za-z0-9_]+=.*|[0-9][0-9.]*[smhdSMHD]?")
+_ASCII_LOWER = str.maketrans("ABCDEFGHIJKLMNOPQRSTUVWXYZ", "abcdefghijklmnopqrstuvwxyz")
+
+
+def _last_part(word: str) -> str:
+    return word.rsplit("/", 1)[-1]
+
+
+def _file_name(word: str) -> str:
+    return _last_part(word.rstrip("/")).translate(_ASCII_LOWER)
+
+
+def _is_fetch(word: str) -> bool:
+    return _last_part(word).translate(_ASCII_LOWER) in _FETCH_NAMES
+
+
+def _add_name(names: set[str], word: str) -> None:
+    name = _file_name(word)
+    if name and name != "-":
+        names.add(name)
+
+
+def _saved_names(command: str) -> set[str]:
+    """Where the curl or wget in this command saves: -o/-O and > targets,
+    tee arguments, and URL path ends in the curl or wget stage."""
+    names: set[str] = set()
+    for stage in command.split("|"):
+        tokens = _SAVE_TOKEN.findall(stage)
+        fetch = any(_is_fetch(t) for t in tokens)
+        tee = bool(tokens) and _file_name(tokens[0]) == "tee"
+        take = False
+        for i, t in enumerate(tokens):
+            if t == ">":
+                take = True
+                continue
+            if take:
+                # The target; a URL after -O also counts by its path below.
+                take = False
+                _add_name(names, t)
+            elif t.startswith("-"):
+                if _OUTPUT_OPTION.fullmatch(t):
+                    take = True
+                elif m := _ATTACHED_OUTPUT.fullmatch(t):
+                    _add_name(names, m.group(1) or m.group(2))
+                continue
+            if tee and i > 0:
+                _add_name(names, t)
+            elif fetch and "/" in t and not _is_fetch(t):
+                _add_name(names, re.split(r"[?#]", t, maxsplit=1)[0])
+    return names
+
+
+def _runs_saved(words: list[str], saved: set[str]) -> bool:
+    i = 0
+    while i < len(words) and (_WRAP_NAME.fullmatch(_last_part(words[i])) or _WRAP_ARG.fullmatch(words[i])):
+        i += 1
+        while i < len(words) and words[i].startswith("-"):
+            i += 1
+    if i == len(words):
+        return False
+    if "/" in words[i] and _file_name(words[i]) in saved:
+        return True
+    if _RUNNER_NAME.fullmatch(_last_part(words[i])):
+        args = [w for w in words[i + 1 :] if not w.startswith("-")]
+        return bool(args) and _file_name(args[0]) in saved
+    return False
+
+
+def runs_downloaded_file(text: str) -> bool:
+    """True when a later command on the same line runs a file an earlier
+    curl or wget on it saved."""
+    for line in _LINE_SPLIT.split(text):
+        saved: set[str] = set()
+        for command in _COMMAND_LIST_SPLIT.split(line):
+            if saved and any(_runs_saved(_WORD.findall(stage), saved) for stage in command.split("|")):
+                return True
+            if any(_is_fetch(w) for w in _WORD.findall(command)):
+                saved |= _saved_names(command)
+    return False
+
+
 # Move to Trash, Empty Trash, delete immediately: deleting files.
 CONFIRM_COMBOS = [
     {"cmd", "delete"},
@@ -2634,6 +2750,21 @@ class Verdict:
     # The user said yes to this line (finalize). Sent to the client as
     # `confirmed`: a client types into a password field only with it.
     confirmed: bool = False
+    # Public #3172: where the keys of this line will go, `App, window title`,
+    # shown in the terminal prompt so the yes is for that window. Set only
+    # for a line bound to its planned window; "" keeps the prompt as it was.
+    into: str = ""
+
+
+# The longest window title the prompt shows (titles can hold private text).
+PROMPT_TITLE_CHARS = 60
+
+
+def prompt_label(text: str, limit: int = PROMPT_TITLE_CHARS) -> str:
+    """A name or window title as the prompt shows it: printable characters
+    only, whitespace runs as one space, cut to `limit` with an ellipsis."""
+    clean = " ".join("".join(ch if ch.isprintable() else " " for ch in text or "").split())
+    return clean if len(clean) <= limit else clean[: limit - 1].rstrip() + "…"
 
 
 def normalized_score(a: Answer, levels: int) -> float | None:
@@ -2810,9 +2941,12 @@ class SafetyGate:
         # The Windows check reads the raw text: normalize_for_deny drops
         # backslashes, which are path separators on Windows.
         joined = join_continuations(text)
+        plain = normalize_for_deny(text)
+        joined_plain = normalize_for_deny(joined) if joined != text else None
         if (
-            DENY_TEXT.search(normalize_for_deny(text))
-            or (joined != text and DENY_TEXT.search(normalize_for_deny(joined)))
+            DENY_TEXT.search(plain)
+            or runs_downloaded_file(plain)
+            or (joined_plain is not None and (DENY_TEXT.search(joined_plain) or runs_downloaded_file(joined_plain)))
             or (self.platform == "windows" and windows_deny(text))
         ):
             return Verdict("deny", "dangerous shell text")
@@ -3643,8 +3777,16 @@ class SafetyGate:
         return v
 
 
+def confirm_prompt(cmd: Command, verdict: Verdict) -> str:
+    """The terminal's `[y/N]` line. A line bound to its planned window
+    (public #3172) also says where its keys will go: `... into Notepad,
+    Untitled - Notepad`."""
+    into = f" into {verdict.into}" if verdict.into else ""
+    return f"\n[confirm] {describe_command(cmd)}{into}  ({verdict.reason}). Run it? [y/N] "
+
+
 async def terminal_confirm(cmd: Command, verdict: Verdict) -> bool:
-    prompt = f"\n[confirm] {describe_command(cmd)}  ({verdict.reason}). Run it? [y/N] "
+    prompt = confirm_prompt(cmd, verdict)
     try:
         async with asyncio.timeout(60):
             # Keys typed before the prompt opened are discarded; a failed

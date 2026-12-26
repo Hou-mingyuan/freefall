@@ -77,6 +77,15 @@ _PAGE_SCROLL = re.compile(
 _PAGE_KEY = re.compile(r"^page\s+(up|down)$", re.I)
 _ANOTHER_PAGE = re.compile(r"^(?:another|one\s+more|next)\s+(?:full\s+)?(?:page|screen)$|^another(?:\s+one)?$", re.I)
 _TAB = re.compile(r"^(?:(?:go|switch)\s+to\s+)?(?:the\s+)?(next|previous|prev)\s+tab$", re.I)
+_SWITCH = re.compile(r"^switch\s+to\s+(.+)$", re.I)
+# "switch to <these>" is not an app: it stays with the model. Any other name
+# no app or folder has goes to the planner too (Session.switch_fallback).
+_NOT_AN_APP = frozenset(
+    {"tab", "tabs", "window", "windows", "mode", "theme", "view", "account", "profile", "desktop", "space", "screen"}
+    | {"page", "list", "grid", "column", "columns", "one", "other", "next", "previous", "last", "first"}
+    | {"incognito", "fullscreen", "full", "split", "dark", "light", "english", "language", "keyboard", "layout"}
+    | {"drive", "background", "guide", "private", "dry-run", "it", "this", "that", "them", "him", "her"}
+)
 _ZOOM = re.compile(r"^zoom\s+(in|out)$", re.I)
 _CLICK = re.compile(r"^(?:(double|right)[\s-]+)?click(?:\s+(?:here|there|it|that))?$", re.I)
 # Common app shortcuts, English and Spanish, by exact phrasing only: anything
@@ -182,6 +191,7 @@ class Intent:
     count: int = 1
     scale: float = 1.0  # repeat: 1 = again, 0.5 = a little more
     pages: float = 0.0  # scroll: signed pages (down > 0); plan() turns it into pixels of the frame
+    switch: bool = False  # open: said as "switch to <name>" (a name no app has goes to the planner)
 
 
 def _quoted(s: str) -> str | None:
@@ -191,6 +201,25 @@ def _quoted(s: str) -> str | None:
     if len(s) >= 2 and s[0] == "“" and s[-1] == "”":
         return s[1:-1]
     return None
+
+
+def _open_name(rest: str) -> str | None:
+    """The app or folder name in `open <rest>` or `switch to <rest>`, or None
+    when it reads like a task, a link or something that is not a name."""
+    name = re.sub(r"^(the|my)\s+", "", rest, flags=re.I).strip()
+    name = re.sub(r"\s(app|application)$", "", name, flags=re.I).strip()
+    name = re.sub(r"\sfolder$", "", name, flags=re.I).strip()
+    if (
+        not name
+        or len(name) > MAX_OPEN_CHARS
+        or len(name.split()) > 4
+        or not _OPEN_NAME.match(name)
+        or _ARTICLE.match(name)
+        or _TASKY.search(name)
+        or name.lower() in {"tab", "window", "it", "this", "that", "up", "a new tab", "new tab"}
+    ):
+        return None
+    return name
 
 
 def _home_folder(home: Path, name: str) -> str | None:
@@ -305,24 +334,24 @@ def match(
         return Intent("type", text=body)
 
     if verb == "open" and rest:
-        name = re.sub(r"^(the|my)\s+", "", rest, flags=re.I).strip()
-        name = re.sub(r"\s(app|application)$", "", name, flags=re.I).strip()
-        said = name
-        name = re.sub(r"\sfolder$", "", name, flags=re.I).strip()
-        folder = name != said
-        if (
-            not name
-            or len(name) > MAX_OPEN_CHARS
-            or len(name.split()) > 4
-            or not _OPEN_NAME.match(name)
-            or _ARTICLE.match(name)
-            or _TASKY.search(name)
-            or name.lower() in {"tab", "window", "it", "this", "that", "up", "a new tab", "new tab"}
-        ):
+        name = _open_name(rest)
+        if not name:
             return None
+        # "open my Projects folder": ~/Projects when that folder exists (open only, not switch).
+        said = re.sub(r"^(the|my)\s+", "", rest, flags=re.I).strip()
+        said = re.sub(r"\s(app|application)$", "", said, flags=re.I).strip()
+        folder = re.search(r"\sfolder$", said, flags=re.I) is not None
         if folder and home is not None and (found := _home_folder(home, name)):
             return Intent("open", text="~/" + found)
         return Intent("open", text=name)
+
+    # "switch to Safari": the app, as `open` (it opens the app or switches
+    # to it). Tabs, windows, modes and the like go to the model.
+    if (to := _SWITCH.match(s)) and not _TAB.match(low):
+        name = _open_name(to[1])
+        if name and "." not in name and "/" not in name and not set(name.lower().split()) & _NOT_AN_APP:
+            return Intent("open", text=name, switch=True)
+        return None
 
     m = _SCROLL.match(low)
     if m:

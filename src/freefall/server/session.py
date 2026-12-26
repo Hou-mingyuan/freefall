@@ -1849,6 +1849,8 @@ class Session:
                     self.task_deadline = None
                     self.last_planned = (t.id, b)  # also when stopped: what it sent was sent
                     await self.end_drive_grant(b)
+                if result.status == "done":
+                    await self.front_after_open_only(b, result)
             if self.list is not None and any(e[0] == t.id for e in self.list[1]):
                 self.ends[t.id] = result.status  # read by list_status
             if b.cfg.guide:
@@ -1997,6 +1999,20 @@ class Session:
         b.hints.append(hint)
         return b
 
+    def switch_fallback(self):
+        """The planner brain for a "switch to <name>" that named no app or
+        folder (any mode), with no hint: the words go to the model as they
+        would have without the instant command. None when the planner cannot
+        take it (no key, a scripted planner outside its modes)."""
+        provider = self.cfg.provider
+        if scripted(provider) and not self.scripted_ok(self.mode):
+            return None
+        try:
+            self.require_key(provider)
+            return self.brain(planning=True)
+        except Exception:
+            return None
+
     def front_after_open(self):
         """The front app from a client.state that reflects the last line
         that moved focus (an `open` does): its ax_focus names that line or a
@@ -2087,6 +2103,67 @@ class Session:
                 return f"“{opened}” did not come to the front"
             await asyncio.sleep(0.05)
 
+    def open_only(self, b):
+        """A Background planner task whose acting lines were all `open` of an
+        app or folder, the last of which ran: (the name it wrote, the app the
+        client named, its kind). None otherwise, and wherever the front app
+        cannot be checked (checks_front), the task asked for Drive (an open
+        in Drive activates), or nothing acts for real (dry-run, Guide, a
+        local session)."""
+        from .dispatch import WireSink
+
+        acted = getattr(b, "acted", None)
+        if (
+            not acted
+            or self.mode != "background"
+            or self.local
+            or b.cfg.dry_run
+            or b.cfg.guide
+            or getattr(b, "_drive_asked", False)
+            or not isinstance(b.executor, WireSink)
+            or not self.checks_front()
+        ):
+            return None
+        if any(cmd.verb != "open" for cmd, _ in acted):
+            return None
+        ran = [(cmd, res) for cmd, res in acted if res.error is None]
+        if not ran or any(res.opened_kind not in ("app", "folder") for _, res in ran):
+            return None  # a link or mail draft opened too, or nothing opened
+        cmd, res = ran[-1]
+        return cmd.args["text"], res.opened_app or cmd.args["text"], res.opened_kind
+
+    async def front_after_open_only(self, b, result) -> None:
+        """A Background planner task that only opened (or switched to) an app
+        ends with it in front, as an instant open does: its last open is sent
+        once more with `activate` (docs/PROTOCOL.md), and the task is done
+        only when a fresh frontmost report names the app. Otherwise it ends
+        unverified, saying why. No other Background task changes."""
+        from .dispatch import error_code
+
+        target = self.open_only(b)
+        if target is None:
+            return
+        name, opened, kind = target
+        front = self.brain(model=NoModel())  # a brain of its own: b's open-again guard would skip the line
+        self.activate_open, self.opened_kind = True, None
+        try:
+            await front.raw([f"open {quote(name)}"], untasked=False)
+        except Exception as exc:  # noqa: BLE001 - the task is reported as not done, never crashed
+            why = f"bringing “{opened[:80]}” forward failed ({error_code(str(exc)) or 'error'})"
+        else:
+            failed = next((m for m in front.timings if m.extra.get("error") or m.extra.get("verdict") == "deny"), None)
+            if failed is not None or not front.timings:
+                code = error_code(failed.extra.get("error") or "denied") if failed is not None else "not sent"
+                why = f"bringing “{opened[:80]}” forward did not run ({code})"
+            else:
+                why = await self.instant_in_front(front._opened or opened, self.opened_kind or kind)
+        finally:
+            self.activate_open = False
+        b._log("open_front", ok=why is None, kind=kind, reason=why)
+        if why is not None:
+            result.status = "unverified"
+            result.error = why + ". Background mode brings an app forward only when its open can; switch to Drive."
+
     def start_instant(self, text, intent, mode=None, decider=None, user=False):
         """Run an instant command as a task of its own (src/freefall/instant.py)."""
         self.mode = mode or self.mode
@@ -2152,7 +2229,12 @@ class Session:
                 error = failed[0].extra.get("error") if failed else None
                 site = None
                 if not ran and opens_app and error_code(error) == "open_not_found":
-                    if (site := site_for(intent.text)) is not None:
+                    if intent.switch:
+                        # "switch to English": no app has that name, so it was
+                        # not about an app. The planner takes the request as
+                        # if no instant command had matched (nothing was posted).
+                        handoff = self.switch_fallback()
+                    elif (site := site_for(intent.text)) is not None:
                         # A well-known site's name (open_sites): its https root,
                         # through the gate like any line. No model call. A
                         # brain of its own: the refusal above interrupted this one.

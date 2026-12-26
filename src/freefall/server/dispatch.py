@@ -500,6 +500,8 @@ class WireSink(Executor):
         )
         result = ExecResult(cmd, posted_t=s.clock.now(), posted_client_t=client_t)
         observed = reply.get("observed")
+        if isinstance(observed, dict) and isinstance(observed.get("via"), str):
+            result.via = observed["via"][:32]
         if cmd.verb == "open" and isinstance(observed, dict) and observed.get("open") in OPEN_KINDS:
             result.opened_kind = observed["open"]
         if cmd.verb == "open":
@@ -648,6 +650,9 @@ DRIVE_NEEDS = {
     "background_drag": "pointer",
     "background_focus": "keys",
 }
+# Background: a click or Return posted to the process that changed nothing on
+# screen this many times in one task asks Drive (reason pointer, SessionBrain._settle).
+NO_EFFECT_ASKS = 2
 DRIVE_ASK_TIMEOUT_S = 60  # no answer in time is a no, as with confirmations
 DRIVE_ASKS = {
     "keys": "This task needs control of your keyboard. Allow Drive for this task?",
@@ -842,6 +847,7 @@ class SessionBrain(Brain):
     _drive_asked = False
     drive_grant: tuple | None = None
     drive_end_why: str | None = None
+    _no_effect = 0  # Background lines posted to the process that changed nothing (NO_EFFECT_ASKS)
 
     def effective_mode(self) -> str:
         return task_mode(self)
@@ -966,6 +972,26 @@ class SessionBrain(Brain):
         self.interrupt("drive asked")
         await self.ask_drive("keys", cmd)
         return True
+
+    async def _settle(self) -> bool:
+        """Background: a click or Return posted to the app's process that
+        changes nothing on screen, twice in one task, becomes the Drive ask
+        (reason pointer). The app may ignore input it gets in the background;
+        only the real pointer and keyboard can do that step. The same check
+        as the "No visible screen change" feedback; AX lines never count."""
+        cmd, via = self._last_mutating_cmd, self._last_mutating_via
+        no_change = await super()._settle()
+        if no_change and cmd is not None and via == "pid-events" and self.cfg.background:
+            self._no_effect += 1
+            if (
+                self._no_effect >= NO_EFFECT_ASKS
+                and self._turn_no < self.cfg.max_turns  # a yes needs a turn left to use it
+                and self.drive_can_ask()
+                and not self.killswitch.stopped
+            ):
+                self._log("drive_no_effect", count=self._no_effect, verb=cmd.verb)
+                await self.ask_drive("pointer", cmd)
+        return no_change
 
     def _posted_nothing(self, cmd, error):
         return posted_nothing(error, cmd, self.executor.s)

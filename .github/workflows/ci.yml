@@ -114,6 +114,10 @@ jobs:
           rustup target add x86_64-pc-windows-msvc --toolchain "$RUST_TOOLCHAIN"
       - name: Clippy (warnings are errors) and every client test, end to end with the real brain
         if: runner.os != 'Windows'
+        env:
+          # The backtracking timing guard: its pull request set on pull
+          # requests, the full set on pushes to main and manual runs (Makefile).
+          BACKTRACKING: ${{ github.event_name == 'pull_request' && 'pr' || 'full' }}
         run: make ci-rust
       - name: Clippy and client tests (Windows)
         if: runner.os == 'Windows'
